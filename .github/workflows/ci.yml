@@ -1,0 +1,347 @@
+name: CI/CD & SonarQube
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Lint, Format & Fast Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: documind
+          POSTGRES_PASSWORD: documind
+          POSTGRES_DB: documind_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install system OCR and OpenCV libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            tesseract-ocr-fra \
+            libgl1 \
+            libglib2.0-0
+
+      - name: Install CPU PyTorch and project dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -e ".[dev,mlops]"
+
+      - name: Run Ruff lint check
+        run: ruff check .
+
+      - name: Run Black format check
+        run: black --check .
+
+      - name: Run fast pytest suite with branch coverage
+        env:
+          DOCUMIND_TEST_DATABASE_URL: postgresql://documind:documind@127.0.0.1:5432/documind_test
+          DOCUMIND_PRETRAINED_OCR: "off"
+          DOCUMIND_HANDWRITING: "off"
+        run: pytest -m "not slow" -rs --cov=src/documind --cov-report=xml:coverage.xml --cov-report=term-missing
+
+      - name: Upload coverage.xml artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          if-no-files-found: error
+
+  sonarqube:
+    name: SonarQube Cloud Analysis
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download coverage.xml artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: coverage-xml
+
+      - name: Run SonarQube Cloud scan
+        uses: SonarSource/sonarqube-scan-action@v8
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  evaluation:
+    name: Model & OCR Evaluation Gate
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install system OCR and OpenCV libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            tesseract-ocr-fra \
+            libgl1 \
+            libglib2.0-0
+
+      - name: Install CPU PyTorch and project dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -e ".[dev,mlops]"
+
+      - name: Run OCR & NLP evaluation gate with MLflow tracking
+        env:
+          DOCUMIND_PRETRAINED_OCR: "off"
+          DOCUMIND_HANDWRITING: "off"
+        run: |
+          python scripts/evaluate_pipeline.py \
+            --dataset tests/fixtures/eval_dataset/ground_truth.json \
+            --output-dir eval_artifacts \
+            --mlflow-uri sqlite:///eval_artifacts/mlflow_ci.db \
+            --artifact-dir eval_artifacts/mlruns
+
+      - name: Upload evaluation artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evaluation-report
+          path: |
+            eval_artifacts/eval_summary.json
+            eval_artifacts/errors_sample.json
+          if-no-files-found: warn
+
+  docker-validate:
+    name: Validate Docker Compose & UI Image
+    needs: [lint-and-test, evaluation]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate Docker Compose configuration
+        run: |
+          cp .env.example .env
+          docker compose --profile observability config -q
+
+      - name: Build lightweight Streamlit UI image
+        run: docker build -f Dockerfile.ui -t documind-ui:ci .
+
+  publish-images:
+    name: Build & Push Docker Images (GHCR)
+    needs: [lint-and-test, sonarqube, evaluation, docker-validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free runner disk space for OCR image build
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Compute lowercase GHCR image tags
+        id: meta
+        run: |
+          OWNER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="$(echo "${{ github.sha }}" | cut -c1-7)"
+          echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "api_image=ghcr.io/${OWNER}/documind-api" >> "$GITHUB_OUTPUT"
+          echo "ui_image=ghcr.io/${OWNER}/documind-ui" >> "$GITHUB_OUTPUT"
+
+      - name: Build API and UI Docker images
+        run: |
+          REPO_URL="https://github.com/${{ github.repository }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          API_IMG="${{ steps.meta.outputs.api_image }}"
+          UI_IMG="${{ steps.meta.outputs.ui_image }}"
+
+          docker build -f Dockerfile.api \
+            --provenance=false \
+            --sbom=false \
+            --label "org.opencontainers.image.source=${REPO_URL}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.title=documind-api" \
+            --label "org.opencontainers.image.description=DocuMind FastAPI OCR backend (YOLO11s + TrOCR + Tesseract + Poppler)" \
+            -t "${API_IMG}:sha-${SHORT_SHA}" \
+            -t "${API_IMG}:latest" \
+            .
+
+          docker build -f Dockerfile.ui \
+            --provenance=false \
+            --sbom=false \
+            --label "org.opencontainers.image.source=${REPO_URL}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.title=documind-ui" \
+            --label "org.opencontainers.image.description=DocuMind lightweight Streamlit frontend" \
+            -t "${UI_IMG}:sha-${SHORT_SHA}" \
+            -t "${UI_IMG}:latest" \
+            .
+
+          docker images "${API_IMG}"
+          docker images "${UI_IMG}"
+
+      - name: Smoke test built API and UI images
+        run: |
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          API_TAG="${{ steps.meta.outputs.api_image }}:sha-${SHORT_SHA}"
+          UI_TAG="${{ steps.meta.outputs.ui_image }}:sha-${SHORT_SHA}"
+
+          docker run --rm --entrypoint "" "${API_TAG}" sh -c \
+            "tesseract --version | head -n 1 && pdftoppm -v 2>&1 | head -n 1 && python -c 'import documind; print(documind.__file__)'"
+
+          docker run -d --name documind-api-smoke -p 18000:8000 \
+            -e DOCUMIND_PRETRAINED_OCR=off \
+            -e DOCUMIND_HANDWRITING=off \
+            -e DATABASE_URL=postgresql://127.0.0.1:5432/documind \
+            "${API_TAG}"
+          trap 'docker rm -f documind-api-smoke >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 10); do
+            if BODY="$(curl -fsS --max-time 20 http://127.0.0.1:18000/health 2>/dev/null)"; then
+              echo "HEALTH: ${BODY}"
+              echo "${BODY}" | grep -q '"status":"ok"'
+              break
+            fi
+            if [ "$i" -eq 10 ]; then
+              docker logs documind-api-smoke || true
+              echo "API health check failed"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          docker run --rm --entrypoint "" "${UI_TAG}" \
+            python -c "import streamlit, documind.config; print('UI OK')"
+
+      - name: Login and push images to GHCR (main branch only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          API_IMG="${{ steps.meta.outputs.api_image }}"
+          UI_IMG="${{ steps.meta.outputs.ui_image }}"
+
+          push_with_retry() {
+            local image="$1"
+            for attempt in 1 2 3; do
+              echo "Pushing ${image} (attempt ${attempt}/3)..."
+              if docker push "${image}"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "Push failed for ${image}; retrying in 10s..."
+                sleep 10
+              fi
+            done
+            echo "ERROR: failed to push ${image} after 3 attempts"
+            return 1
+          }
+
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          push_with_retry "${API_IMG}:sha-${SHORT_SHA}"
+          push_with_retry "${API_IMG}:latest"
+          push_with_retry "${UI_IMG}:sha-${SHORT_SHA}"
+          push_with_retry "${UI_IMG}:latest"
+          docker logout ghcr.io
+  deploy:
+    name: Deploy to Azure
+    needs: publish-images
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Compute image tag
+        id: meta
+        run: |
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy API
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_API_NAME }}
+          images: ghcr.io/${{ steps.meta.outputs.owner }}/documind-api:${{ steps.meta.outputs.tag }}
+
+      - name: Deploy UI
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_UI_NAME }}
+          images: ghcr.io/${{ steps.meta.outputs.owner }}/documind-ui:${{ steps.meta.outputs.tag }}
+
+      - name: Smoke tests
+        env:
+          API_URL: ${{ vars.AZURE_API_URL }}
+          UI_URL: ${{ vars.AZURE_UI_URL }}
+        run: |
+          # /health says "ok" even without a database or models, so check both.
+          for i in $(seq 1 30); do
+            BODY=$(curl -fsS --max-time 30 "$API_URL/health" || true)
+            echo "$BODY"
+            if echo "$BODY" | jq -e '.database == "ok" and .model_present' >/dev/null 2>&1; then
+              break
+            fi
+            [ "$i" -eq 30 ] && exit 1
+            sleep 10
+          done
+          curl -fsS "$API_URL/metrics" >/dev/null
+          curl -fsS --retry 12 --retry-all-errors --retry-delay 10 "$UI_URL/_stcore/health"
